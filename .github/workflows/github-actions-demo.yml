@@ -1,26 +1,15 @@
-name: GitHub Actions Demo
-run-name: ${{ github.actor }} is testing out GitHub Actions 🚀
-on: [push]
+name: workflow.yml
+on: push
+
 jobs:
-  job_1:
-    name: '输出当前的工作路径'
+  npm-build:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "🍏 当前工作路径为 ${{ github.workspace }}"
-      - uses: actions/checkout@v6
-      - run: git log -1
-  job_2:
-    name: 'Explore-GitHub-Actions'
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "🎉 该作业由 ${{ github.event_name }} 事件自动触发。"
-      - run: echo "🐧 该作业正在 GitHub 托管的 ${{ runner.os }} 服务器上运行！"
-      - run: echo "🔎 当前分支为 ${{ github.ref }}，仓库为 ${{ github.repository }}。"
-      - name: Check out repository code
-        uses: actions/checkout@v6
-      - run: echo "💡 ${{ github.repository }} 仓库已克隆到运行器。"
-      - run: echo "🖥️ 工作流现已准备好在运行器上测试你的代码。"
-      - name: List files in the repository
-        run: |
-          ls ${{ github.workspace }}
-      - run: echo "🍏 该作业的状态为 ${{ job.status }}。"
+      - uses: actions/checkout@v4
+      - run: pwd
+      - run: echo "当前系统node版本为$(node -v)"
+      - run: echo "当前系统npm版本为$(npm -v)"
+      - run: echo "安装项目依赖..."
+      - run: npm install
+      - run: echo "构建项目..."
+      - run: npm run build
