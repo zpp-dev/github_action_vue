@@ -2,7 +2,15 @@ name: GitHub Actions Demo
 run-name: ${{ github.actor }} is testing out GitHub Actions 🚀
 on: [push]
 jobs:
-  Explore-GitHub-Actions:
+  job_1:
+    name: '输出当前的工作路径'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "🍏 当前工作路径为 ${{ github.workspace }}"
+      - uses: actions/checkout@v6
+      - run: git log -1
+  job_2:
+    name: 'Explore-GitHub-Actions'
     runs-on: ubuntu-latest
     steps:
       - run: echo "🎉 该作业由 ${{ github.event_name }} 事件自动触发。"
