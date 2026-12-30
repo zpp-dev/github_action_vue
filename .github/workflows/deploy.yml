@@ -1,0 +1,107 @@
+name: 构建镜像和部署
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------- Job1：构建并且推送镜像 --------------
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # 关键：允许推送到GHCR
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 设置Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 生成镜像标签和元数据
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=long
+            type=raw,value=latest
+
+      - name: 构建并且推送镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: ./
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+
+  # ---------- Job2：部署到服务器 --------------
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码（仅为拿到docker-compose.yml）
+        uses: actions/checkout@v4
+
+      - name: 同步编排文件到服务器
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          password: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || '22' }}
+          source: "docker-compose.yml"
+          target: ${{ vars.APP_DIR }}
+          overwrite: true
+
+      - name: 拉取镜像并且重启容器
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          password: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || '22' }}
+          script: |
+            set -euo pipefail
+            cd ${{ vars.APP_DIR }}
+            
+            echo ">> 拉取最新的镜像"
+            docker-compose pull
+            
+            echo ">> 重建容器"
+            docker-compose up -d --remove-orphans
+            
+            echo ">> 清理72小时之前的悬空镜像"
+            docker image prune -f --filter "until=72h" || true
+            
+            echo ">> 健康检查"
+            for i in $(seq 1 20); do
+              if curl -fsS http://127.0.0.1/health > /dev/null; then
+                echo "健康检查OK"
+                docker compose ps
+                exit 0
+              fi
+              sleep 3
+            done
+            echo "!!健康检查失败，输出容器日志"
+            docker compose logs --tail=100
+            exit 1
+            
+            
+            
