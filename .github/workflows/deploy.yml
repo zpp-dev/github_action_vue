@@ -59,6 +59,19 @@ jobs:
       - name: 拉取代码（仅为拿到docker-compose.yml）
         uses: actions/checkout@v4
 
+      - name: 诊断部署密钥
+        env:
+          K: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          echo "长度: ${#K}"
+          echo "行数: $(printf '%s\n' "$K" | wc -l)"
+          case "$K" in
+            -----BEGIN*PRIVATE\ KEY-----*) echo "BEGIN 头: OK" ;;
+            *) echo "::error::不是私钥全文或为空" ;;
+          esac
+          printf '%s' "$K" | grep -q $'\r' && echo "::warning::含 CR，CRLF 问题" || true
+
+
       - name: 同步编排文件到服务器
         uses: appleboy/scp-action@v0.1.7
         with:
