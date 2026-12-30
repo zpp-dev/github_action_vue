@@ -51,85 +51,59 @@ jobs:
           cache-to: type=gha,mode=max
 
 
-  # ---------- Job2：部署到服务器 --------------
+  # ============ Job 2：通知服务器更新 ============
   deploy:
-    needs: build
+    needs: build             # 必须等镜像推送成功
     runs-on: ubuntu-latest
     steps:
-      - name: 拉取代码（仅为拿到docker-compose.yml）
+      - name: 拉取代码（仅为拿到 docker-compose.yml）
         uses: actions/checkout@v4
 
-      - name: 测试 CI 公钥认证
+      - name: 同步编排文件到服务器
         env:
           K: ${{ secrets.SERVER_SSH_KEY }}
           HOST: ${{ secrets.SERVER_HOST }}
           USER: ${{ secrets.SERVER_USER }}
           PORT: ${{ vars.SERVER_PORT || '22' }}
+          APP_DIR: ${{ vars.APP_DIR }}
         run: |
+          set -euo pipefail
+          test -n "$APP_DIR" || { echo "::error::Variables 里没有配置 APP_DIR"; exit 1; }
           printf '%s\n' "$K" > /tmp/deploy_key && chmod 600 /tmp/deploy_key
-          ssh -o StrictHostKeyChecking=no \
-              -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
-              -i /tmp/deploy_key -p "$PORT" "$USER@$HOST" "echo CI_PUBKEY_OK"
+          OPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/deploy_key"
+          ssh $OPT -p "$PORT" "$USER@$HOST" "mkdir -p $APP_DIR"
+          scp $OPT -P "$PORT" docker-compose.yml "$USER@$HOST:$APP_DIR/"
 
-
-      - name: 诊断部署密钥
+      - name: 拉取新镜像并重启容器
         env:
           K: ${{ secrets.SERVER_SSH_KEY }}
+          HOST: ${{ secrets.SERVER_HOST }}
+          USER: ${{ secrets.SERVER_USER }}
+          PORT: ${{ vars.SERVER_PORT || '22' }}
+          APP_DIR: ${{ vars.APP_DIR }}
         run: |
-          echo "长度: ${#K}"
-          echo "行数: $(printf '%s\n' "$K" | wc -l)"
-          case "$K" in
-            -----BEGIN*PRIVATE\ KEY-----*) echo "BEGIN 头: OK" ;;
-            *) echo "::error::不是私钥全文或为空" ;;
-          esac
-          printf '%s' "$K" | grep -q $'\r' && echo "::warning::含 CR，CRLF 问题" || true
-          
-      
-
-
-      - name: 同步编排文件到服务器
-        uses: appleboy/scp-action@v0.1.7
-        with:
-          host: ${{ secrets.SERVER_HOST }}
-          username: ${{ secrets.SERVER_USER }}
-          password: ${{ secrets.SERVER_SSH_KEY }}
-          port: ${{ secrets.SERVER_PORT || '22' }}
-          source: "docker-compose.yml"
-          target: ${{ vars.APP_DIR }}
-          overwrite: true
-
-      - name: 拉取镜像并且重启容器
-        uses: appleboy/ssh-action@v1.2.0
-        with:
-          host: ${{ secrets.SERVER_HOST }}
-          username: ${{ secrets.SERVER_USER }}
-          password: ${{ secrets.SERVER_SSH_KEY }}
-          port: ${{ secrets.SERVER_PORT || '22' }}
-          script: |
-            set -euo pipefail
-            cd ${{ vars.APP_DIR }}
-            
-            echo ">> 拉取最新的镜像"
-            docker-compose pull
-            
-            echo ">> 重建容器"
-            docker-compose up -d --remove-orphans
-            
-            echo ">> 清理72小时之前的悬空镜像"
-            docker image prune -f --filter "until=72h" || true
-            
-            echo ">> 健康检查"
-            for i in $(seq 1 20); do
-              if curl -fsS http://127.0.0.1/health > /dev/null; then
-                echo "健康检查OK"
-                docker compose ps
-                exit 0
-              fi
-              sleep 3
-            done
-            echo "!!健康检查失败，输出容器日志"
-            docker compose logs --tail=100
-            exit 1
-            
-            
-            
+          set -euo pipefail
+          printf '%s\n' "$K" > /tmp/deploy_key && chmod 600 /tmp/deploy_key
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -i /tmp/deploy_key -p "$PORT" "$USER@$HOST" "APP_DIR='$APP_DIR' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "$APP_DIR"
+          echo ">> 拉取最新镜像"
+          docker compose pull
+          echo ">> 重建容器"
+          docker compose up -d --remove-orphans
+          echo ">> 清理 72 小时前的悬空镜像"
+          docker image prune -f --filter "until=72h" || true
+          echo ">> 健康检查"
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1/health >/dev/null; then
+              echo "health check OK"
+              docker compose ps
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "!! 健康检查失败，输出容器日志"
+          docker compose logs --tail=100
+          exit 1
+          REMOTE
