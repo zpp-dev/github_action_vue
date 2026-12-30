@@ -59,6 +59,19 @@ jobs:
       - name: 拉取代码（仅为拿到docker-compose.yml）
         uses: actions/checkout@v4
 
+      - name: 测试 CI 公钥认证
+        env:
+          K: ${{ secrets.SERVER_SSH_KEY }}
+          HOST: ${{ secrets.SERVER_HOST }}
+          USER: ${{ secrets.SERVER_USER }}
+          PORT: ${{ vars.SERVER_PORT || '22' }}
+        run: |
+          printf '%s\n' "$K" > /tmp/deploy_key && chmod 600 /tmp/deploy_key
+          ssh -o StrictHostKeyChecking=no \
+              -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+              -i /tmp/deploy_key -p "$PORT" "$USER@$HOST" "echo CI_PUBKEY_OK"
+
+
       - name: 诊断部署密钥
         env:
           K: ${{ secrets.SERVER_SSH_KEY }}
@@ -70,6 +83,8 @@ jobs:
             *) echo "::error::不是私钥全文或为空" ;;
           esac
           printf '%s' "$K" | grep -q $'\r' && echo "::warning::含 CR，CRLF 问题" || true
+          
+      
 
 
       - name: 同步编排文件到服务器
