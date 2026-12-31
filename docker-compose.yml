@@ -1,10 +1,17 @@
+# 仓库根目录 docker-compose.yml（Traefik 预览版）
+# IMAGE_TAG / ROUTER_NAME / ROUTER_RULE 由 GitHub Actions 在服务器上注入环境变量
 services:
   web:
-    image: ghcr.io/zpp-dev/github_action_vue:latest
-    container_name: vue-web
-    ports:
-      - "80:80"
+    image: ghcr.io/zpp-dev/github_action_vue:${IMAGE_TAG:-latest}
     restart: unless-stopped
+    networks:
+      - preview
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=preview
+      - 'traefik.http.routers.${ROUTER_NAME:-preview}.entrypoints=web'
+      - 'traefik.http.routers.${ROUTER_NAME:-preview}.rule=${ROUTER_RULE:-Host(`localhost`)}'
+      - 'traefik.http.services.${ROUTER_NAME:-preview}.loadbalancer.server.port=80'
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
       interval: 30s
@@ -16,3 +23,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+  networks:
+    preview:
+      external: true

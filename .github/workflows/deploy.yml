@@ -1,49 +1,115 @@
-name: 构建镜像和部署
+# 仓库 .github/workflows/deploy.yml（Traefik 动态预览版）
+# 分支数无关：新增/删除分支都不需要修改本文件
+name: 部署和预览(Traefik)
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
+  delete:
   workflow_dispatch:
+    inputs:
+      prune:
+        description: '仅回收已经不存在的分支环境，不触发构建'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 18 * * *' # UTC 18:00 = 北京时间02:00，兜底回收孤儿环境
 
+# 按分支分组，不同分支互不取消；delete 事件的 ref 是短名，统一补成 refs/heads/... 以与 push 同组
 concurrency:
-  group: deploy-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'delete' && format('refs/heads/{0}', github.event.ref) || github.ref }}
   cancel-in-progress: false
 
+env:
+  SERVER_IP: 43.163.244.154
+  BASE_DOMAIN: 43.163.244.154.nip.io
+  IMAGE_NAME: ghcr.io/zpp-dev/github_action_vue
+
 jobs:
-  # ---------- Job1：构建并且推送镜像 --------------
+  # ============ Job 1：派生参数 + 构建推送镜像 ============
   build:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.prune)
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write # 关键：允许推送到GHCR
-
+      packages: write
+    outputs:
+      safe: ${{ steps.slug.outputs.safe }}
+      deploy_tag: ${{ steps.slug.outputs.deploy_tag }}
+      app_dir: ${{ steps.slug.outputs.app_dir }}
+      project: ${{ steps.slug.outputs.project }}
+      router_name: ${{ steps.slug.outputs.router_name }}
+      router_rule: ${{ steps.slug.outputs.router_rule }}
+      health_host: ${{ steps.slug.outputs.health_host }}
     steps:
       - name: 拉取代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: 根据分支名称生成全部部署参数
+        id: slug
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          slug() {
+            local base hash
+            base=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/^-*//; s/-*$//' | cut -c1-32 | sed 's/-*$//')
+            [ -n "$base" ] || return 0
+            if [ "$1" = "main" ]; then
+              printf '%s' "main"
+            else
+              hash=$(printf '%s' "$1" | sha256sum | cut -c1-8)
+              printf '%s-%s' "$base" "$hash"
+            fi
+          }
+          SAFE=$(slug "$BRANCH")
+          test -n "$SAFE" || { echo "::error::分支名无法派生 slug: $BRANCH"; exit 1; }
+          if [ "$BRANCH" = "main" ]; then
+            RULE="Host(\`$SERVER_IP\`, \`$SAFE.$BASE_DOMAIN\`)"
+            DEPLOY_TAG=latest
+            HEALTH_HOST=$SERVER_IP
+          else
+            RULE="Host(\`$SAFE.$BASE_DOMAIN\`)"
+            DEPLOY_TAG=$SAFE
+            HEALTH_HOST=$SAFE.$BASE_DOMAIN
+          fi
+          {
+            echo "safe=$SAFE"
+            echo "deploy_tag=$DEPLOY_TAG"
+            echo "app_dir=/opt/vue-app/$SAFE"
+            echo "project=vue-$SAFE"
+            echo "router_name=vue-$SAFE"
+            echo "router_rule=$RULE"
+            echo "health_host=$HEALTH_HOST"
+          } >> "$GITHUB_OUTPUT"
+          echo "分支 $BRANCH -> slug=$SAFE, tag=$DEPLOY_TAG, host=$HEALTH_HOST"
+
+
 
       - name: 设置Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: 登录GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 生成镜像标签和元数据
+      - name: 生成镜像标签
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=sha,format=long
-            type=raw,value=latest
+            type=raw,value=${{ steps.slug.outputs.safe }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
 
-      - name: 构建并且推送镜像
-        uses: docker/build-push-action@v6
+      - name: 构建并推送镜像
+        uses: docker/build-push-action@v7
         with:
-          context: ./
+          context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -51,59 +117,167 @@ jobs:
           cache-to: type=gha,mode=max
 
 
-  # ============ Job 2：通知服务器更新 ============
+
+  # ============ Job 2：部署该分支的预览容器（无端口映射，靠 Traefik label 路由）============
   deploy:
-    needs: build             # 必须等镜像推送成功
+    needs: build
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.prune)
     runs-on: ubuntu-latest
     steps:
-      - name: 拉取代码（仅为拿到 docker-compose.yml）
-        uses: actions/checkout@v4
+      - name: 拉取代码(仅为拿到docker-compose.yml)
+        uses: actions/checkout@v6
 
       - name: 同步编排文件到服务器
         env:
-          K: ${{ secrets.SERVER_SSH_KEY }}
+          K: ${{ secrets.SERVER_SSH_KEY  }}
           HOST: ${{ secrets.SERVER_HOST }}
           USER: ${{ secrets.SERVER_USER }}
-          PORT: ${{ vars.SERVER_PORT || '22' }}
-          APP_DIR: ${{ vars.APP_DIR }}
+          SSH_PORT: ${{ vars.SERVER_PORT || '22' }}
+          APP_DIR: ${{ needs.build.outputs.app_dir }}
         run: |
           set -euo pipefail
-          test -n "$APP_DIR" || { echo "::error::Variables 里没有配置 APP_DIR"; exit 1; }
+          test -n "$APP_DIR" || { echo "::error::APP_DIR 未生成"; exit 1; }
           printf '%s\n' "$K" > /tmp/deploy_key && chmod 600 /tmp/deploy_key
           OPT="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/deploy_key"
-          ssh $OPT -p "$PORT" "$USER@$HOST" "mkdir -p $APP_DIR"
-          scp $OPT -P "$PORT" docker-compose.yml "$USER@$HOST:$APP_DIR/"
+          ssh $OPT -p "$SSH_PORT" "$USER@$HOST" "mkdir -p $APP_DIR"
+          scp $OPT -P "$SSH_PORT" docker-compose.yml "$USER@$HOST:$APP_DIR/"
 
-      - name: 拉取新镜像并重启容器
+      - name: 启动 / 更新该分支容器并探活
         env:
           K: ${{ secrets.SERVER_SSH_KEY }}
           HOST: ${{ secrets.SERVER_HOST }}
           USER: ${{ secrets.SERVER_USER }}
-          PORT: ${{ vars.SERVER_PORT || '22' }}
-          APP_DIR: ${{ vars.APP_DIR }}
+          SSH_PORT: ${{ vars.SERVER_PORT || '22' }}
+          APP_DIR: ${{ needs.build.outputs.app_dir }}
+          PROJECT: ${{ needs.build.outputs.project }}
+          IMAGE_TAG: ${{ needs.build.outputs.deploy_tag }}
+          ROUTER_NAME: ${{ needs.build.outputs.router_name }}
+          ROUTER_RULE: ${{ needs.build.outputs.router_rule }}
+          HEALTH_HOST: ${{ needs.build.outputs.health_host }}
         run: |
           set -euo pipefail
           printf '%s\n' "$K" > /tmp/deploy_key && chmod 600 /tmp/deploy_key
           ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-              -i /tmp/deploy_key -p "$PORT" "$USER@$HOST" "APP_DIR='$APP_DIR' bash -s" <<'REMOTE'
+              -i /tmp/deploy_key -p "$SSH_PORT" "$USER@$HOST" \
+              "APP_DIR='$APP_DIR' PROJECT='$PROJECT' IMAGE_TAG='$IMAGE_TAG' ROUTER_NAME='$ROUTER_NAME' ROUTER_RULE='$ROUTER_RULE' HEALTH_HOST='$HEALTH_HOST' bash -s" <<'REMOTE'
           set -euo pipefail
           cd "$APP_DIR"
-          echo ">> 拉取最新镜像"
-          docker compose pull
-          echo ">> 重建容器"
-          docker compose up -d --remove-orphans
-          echo ">> 清理 72 小时前的悬空镜像"
+          export IMAGE_TAG ROUTER_NAME ROUTER_RULE
+          echo ">> 部署 $PROJECT : $IMAGE_TAG"
+          docker compose -p "$PROJECT" pull
+          docker compose -p "$PROJECT" up -d --remove-orphans
           docker image prune -f --filter "until=72h" || true
-          echo ">> 健康检查"
+          echo ">> 经 Traefik 探活（Host: $HEALTH_HOST）"
           for i in $(seq 1 20); do
-            if curl -fsS http://127.0.0.1/health >/dev/null; then
+            if curl -fsS -H "Host: $HEALTH_HOST" http://127.0.0.1/health >/dev/null; then
               echo "health check OK"
-              docker compose ps
+              docker compose -p "$PROJECT" ps
               exit 0
             fi
             sleep 3
           done
-          echo "!! 健康检查失败，输出容器日志"
-          docker compose logs --tail=100
+          echo "!! 健康检查失败"
+          docker compose -p "$PROJECT" logs --tail=100
+          docker logs traefik --tail=50 || true
           exit 1
+          REMOTE
+          
+          
+  # ============ Job 3：分支删除时销毁环境 ============
+  cleanup:
+    if: github.event_name == 'delete' && github.event.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 销毁被删分支的预览环境
+        env:
+          BRANCH: ${{ github.event.ref }}
+          K: ${{ secrets.SERVER_SSH_KEY }}
+          HOST: ${{ secrets.SERVER_HOST }}
+          USER: ${{ secrets.SERVER_USER }}
+          SSH_PORT: ${{ vars.SERVER_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          slug() {
+            local base hash
+            base=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/^-*//; s/-*$//' | cut -c1-32 | sed 's/-*$//')
+            [ -n "$base" ] || return 0
+            if [ "$1" = "main" ]; then
+              printf '%s' "main"
+            else
+              hash=$(printf '%s' "$1" | sha256sum | cut -c1-8)
+              printf '%s-%s' "$base" "$hash"
+            fi
+          }
+          SAFE=$(slug "$BRANCH")
+          test -n "$SAFE" || exit 0
+          [ "$SAFE" = "main" ] && { echo "生产 main 不清理"; exit 0; }
+          printf '%s\n' "$K" > /tmp/deploy_key && chmod 600 /tmp/deploy_key
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -i /tmp/deploy_key -p "$SSH_PORT" "$USER@$HOST" \
+              "SAFE='$SAFE' IMAGE_NAME='$IMAGE_NAME' bash -s" <<'REMOTE'
+          set -euo pipefail
+          if [ -d "/opt/vue-app/$SAFE" ]; then
+            (cd "/opt/vue-app/$SAFE" && docker compose -p "vue-$SAFE" down --volumes --remove-orphans) || true
+          fi
+          rm -rf "/opt/vue-app/$SAFE"
+          docker rmi "$IMAGE_NAME:$SAFE" || true
+          echo "cleanup done: $SAFE"
+          REMOTE
+          
+  # ============ Job 4：定时兜底，回收远程已不存在的分支环境 ============
+  prune:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.prune)
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码（用于 git ls-remote）
+        uses: actions/checkout@v6
+
+      - name: 收集远程分支slug
+        id: keep
+        run: |
+          set -euo pipefail
+          slug() {
+            local base hash
+            base=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/^-*//; s/-*$//' | cut -c1-32 | sed 's/-*$//')
+            [ -n "$base" ] || return 0
+            if [ "$1" = "main" ]; then
+              printf '%s' "main"
+            else
+              hash=$(printf '%s' "$1" | sha256sum | cut -c1-8)
+              printf '%s-%s' "$base" "$hash"
+            fi
+          }
+          KEEP=""
+          while read -r ref; do
+            s=$(slug "${ref#refs/heads/}")
+            [ -n "$s" ] && KEEP="$KEEP $s"
+          done < <(git ls-remote --heads origin | awk '{print $2}')
+          echo "keep=$KEEP" >> "$GITHUB_OUTPUT"
+          echo "远程分支 slug:$KEEP"
+      - name: 回收孤儿环境
+        env:
+          KEEP: ${{ steps.keep.outputs.keep }}
+          K: ${{ secrets.SERVER_SSH_KEY }}
+          HOST: ${{ secrets.SERVER_HOST }}
+          USER: ${{ secrets.SERVER_USER }}
+          SSH_PORT: ${{ vars.SERVER_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$K" > /tmp/deploy_key && chmod 600 /tmp/deploy_key
+          ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -i /tmp/deploy_key -p "$SSH_PORT" "$USER@$HOST" \
+              "KEEP='$KEEP' IMAGE_NAME='$IMAGE_NAME' bash -s" <<'REMOTE'
+          set -euo pipefail
+          for d in /opt/vue-app/*/; do
+            name=$(basename "$d")
+            [ "$name" = "main" ] && continue
+            [ "$name" = "switch" ] && continue
+            case " $KEEP " in *" $name "*) continue ;; esac
+            echo ">> 回收孤儿环境 $name"
+            (cd "$d" && docker compose -p "vue-$name" down --volumes --remove-orphans) || true
+            rm -rf "$d"
+            docker rmi "$IMAGE_NAME:$name" || true
+          done
+          docker image prune -f --filter "until=72h" || true
+          echo "prune done"
           REMOTE
