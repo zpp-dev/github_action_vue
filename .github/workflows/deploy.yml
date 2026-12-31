@@ -63,13 +63,14 @@ jobs:
             fi
           }
           SAFE=$(slug "$BRANCH")
+          PLAIN=$(printf '%s' "$BRANCH" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/^-*//; s/-*$//' | cut -c1-32 | sed 's/-*$//')
           test -n "$SAFE" || { echo "::error::分支名无法派生 slug: $BRANCH"; exit 1; }
           if [ "$BRANCH" = "main" ]; then
             RULE="Host(\`$SERVER_IP\`) || Host(\`$SAFE.$BASE_DOMAIN\`)"
             DEPLOY_TAG=latest
             HEALTH_HOST=$SERVER_IP
           else
-            RULE="Host(\`$SAFE.$BASE_DOMAIN\`)"
+            RULE="Host(\`$SAFE.$BASE_DOMAIN\`) || Host(\`$PLAIN.$BASE_DOMAIN\`)"
             DEPLOY_TAG=$SAFE
             HEALTH_HOST=$SAFE.$BASE_DOMAIN
           fi
