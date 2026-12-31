@@ -65,7 +65,7 @@ jobs:
           SAFE=$(slug "$BRANCH")
           test -n "$SAFE" || { echo "::error::分支名无法派生 slug: $BRANCH"; exit 1; }
           if [ "$BRANCH" = "main" ]; then
-            RULE="Host(\`$SERVER_IP\`, \`$SAFE.$BASE_DOMAIN\`)"
+            RULE="Host(\`$SERVER_IP\`) || Host(\`$SAFE.$BASE_DOMAIN\`)"
             DEPLOY_TAG=latest
             HEALTH_HOST=$SERVER_IP
           else
