@@ -1,5 +1,3 @@
-# 仓库根目录 docker-compose.yml（Traefik 预览版）
-# IMAGE_TAG / ROUTER_NAME / ROUTER_RULE 由 GitHub Actions 在服务器上注入环境变量
 services:
   web:
     image: ghcr.io/zpp-dev/github_action_vue:${IMAGE_TAG:-latest}
@@ -23,6 +21,7 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-  networks:
-    preview:
-      external: true
+
+networks:
+  preview:
+    external: true
