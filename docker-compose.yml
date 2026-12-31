@@ -1,0 +1,27 @@
+services:
+  web:
+    image: ghcr.io/zpp-dev/github_action_vue:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    networks:
+      - preview
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=preview
+      - 'traefik.http.routers.${ROUTER_NAME:-preview}.entrypoints=web'
+      - 'traefik.http.routers.${ROUTER_NAME:-preview}.rule=${ROUTER_RULE:-Host(`localhost`)}'
+      - 'traefik.http.services.${ROUTER_NAME:-preview}.loadbalancer.server.port=80'
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  preview:
+    external: true
